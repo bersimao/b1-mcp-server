@@ -19,8 +19,14 @@ import { RateLimiter } from '../rateLimit/rateLimiter.js';
 import { OperationCoordinator } from '../security/operationCoordinator.js';
 import { effectiveWriteApproval, type ServiceLayerMethod, validateServiceLayerRequest } from '../security/serviceLayerPolicy.js';
 import { ConnectionManager } from '../config/connectionManager.js';
-import { slConnectionKey } from './connectDatabase.js';
+import { slConnectionKey, type ServiceLayerRelogin } from './connectDatabase.js';
 import { formatResult } from './formatResult.js';
+
+/** SL answers an expired or unknown session with 401 (error code 301). */
+function isExpiredSession(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /HTTP 401\b/.test(message);
+}
 
 export function registerServiceLayerTool(
   server: McpServer,
@@ -31,6 +37,7 @@ export function registerServiceLayerTool(
   rateLimiter: RateLimiter,
   coordinator: OperationCoordinator,
   connectionManager: ConnectionManager,
+  relogin?: ServiceLayerRelogin,
 ): void {
   const dbName = () => slAdapter.getDbName() || dbAdapter.getDbName() || '(not connected)';
   // The SL side's own engine: an SL-only profile leaves DbAdapter at its
@@ -275,7 +282,31 @@ export function registerServiceLayerTool(
       logger.log(intent);
 
       try {
-        const result = await slAdapter.execute({ method, url: validated.url, data: body });
+        let result;
+        try {
+          result = await slAdapter.execute({ method, url: validated.url, data: body });
+        } catch (err) {
+          // An idle SL session times out server-side and every later call
+          // returns 401 until someone reconnects. A GET is safe to repeat, so
+          // log back in to the same profile once and retry it. Writes are never
+          // repeated: their first attempt's outcome is not known for certain.
+          if (isWrite || !relogin || !isExpiredSession(err)) throw err;
+          const relog = await relogin();
+          logger.log(logger.createEntry({
+            tool, database: targetDb, dbType: dbType(),
+            operation, tables: [], query: auditQuery,
+            decision: relog.ok ? 'ALLOW' : 'DENY',
+            reason: relog.ok
+              ? 'Service Layer session expired; logged back in to the same profile to retry the GET once.'
+              : `Service Layer session expired; automatic re-login failed: ${relog.reason}`,
+            rule: 'slSessionRelogin',
+          }));
+          if (!relog.ok) {
+            const message = err instanceof Error ? err.message : String(err);
+            throw new Error(`${message}\nThe session expired and automatic re-login failed: ${relog.reason}`);
+          }
+          result = await slAdapter.execute({ method, url: validated.url, data: body });
+        }
         intent.durationMs = result.durationMs;
         intent.reason = `${method} completed successfully.`;
         logger.log(intent);

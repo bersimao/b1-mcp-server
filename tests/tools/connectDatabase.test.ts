@@ -18,7 +18,7 @@ import { AuditLogger } from '../../src/logging/auditLogger.js';
 import { RateLimiter } from '../../src/rateLimit/rateLimiter.js';
 import { OperationCoordinator } from '../../src/security/operationCoordinator.js';
 import { ServiceLayerTrustStore } from '../../src/security/serviceLayerTrustStore.js';
-import { registerConnectDatabaseTool } from '../../src/tools/connectDatabase.js';
+import { createServiceLayerRelogin, registerConnectDatabaseTool } from '../../src/tools/connectDatabase.js';
 import type { Config } from '../../src/config/settings.js';
 
 const directories: string[] = [];
@@ -686,5 +686,86 @@ describe('connect_database profile reload and TLS enrollment', () => {
     await expect(ctx.handler({ query: 'other' }, { sendRequest: vi.fn() }))
       .rejects.toThrow('pool close failed');
     expect(ctx.sl.isConnected()).toBe(false);
+  });
+});
+
+describe('createServiceLayerRelogin (expired Service Layer session)', () => {
+  function reloginSetup(id: string, extra: Record<string, unknown> = {}) {
+    const directory = mkdtempSync(join(tmpdir(), 'sl-relogin-test-'));
+    directories.push(directory);
+    const connectionsFile = join(directory, 'connections.json');
+    const trustFile = join(directory, 'service-layer-trust.json');
+    const profile = {
+      id, dbType: 'hana', dbName: 'SBO_CLIENT',
+      slUrl: 'https://sap.example.com:50000/b1s/v2', slUser: 'sl-user', slPassword: 'sl-secret',
+      slAllowedMethods: ['GET'], ...extra,
+    };
+    writeProfiles(connectionsFile, [profile]);
+    const manager = new ConnectionManager(connectionsFile);
+    manager.load();
+    const sl = new ServiceLayerAdapter();
+    Object.assign(sl, { dbName: 'SBO_CLIENT', initialised: true, connectionKey: slConnectionKey(profile) });
+    const slInit = vi.spyOn(sl, 'init').mockResolvedValue();
+    vi.spyOn(sl, 'disconnect').mockResolvedValue();
+    const config = {
+      connectionsFile, slTrustFile: trustFile, slTimeoutMs: 30000, maxResultChars: 100000,
+    } as Config;
+    const relogin = createServiceLayerRelogin(sl, config, manager, new ServiceLayerTrustStore(trustFile));
+    return { relogin, sl, slInit, connectionsFile, profile };
+  }
+  const strictCert = {
+    origin: 'https://sap.example.com:50000', certificateSha256: 'AA:BB',
+    subject: '{}', issuer: '{}', validFrom: 'now', validTo: 'later', strictTlsValid: true,
+  };
+
+  it('logs back in to the same profile with the same session key, without prompting', async () => {
+    const ctx = reloginSetup('relogin_ok');
+    inspectCertificate.mockResolvedValue(strictCert);
+
+    const result = await ctx.relogin();
+
+    expect(result).toEqual({ ok: true });
+    expect(ctx.slInit).toHaveBeenCalledOnce();
+    expect(ctx.slInit).toHaveBeenCalledWith(expect.objectContaining({
+      database: 'SBO_CLIENT', username: 'sl-user', password: 'sl-secret',
+      connectionKey: slConnectionKey(ctx.profile), allowedMethods: ['GET'],
+    }));
+  });
+
+  it('does not log in when the profile changed or is gone in the connections file', async () => {
+    const ctx = reloginSetup('relogin_changed');
+    writeProfiles(ctx.connectionsFile, [{ ...ctx.profile, slAllowedMethods: ['GET', 'PATCH'] }]);
+
+    const result = await ctx.relogin();
+
+    expect(result.ok).toBe(false);
+    expect(result.ok === false && result.reason).toContain('connect_database');
+    expect(ctx.slInit).not.toHaveBeenCalled();
+    expect(inspectCertificate).not.toHaveBeenCalled();
+  });
+
+  it('fails closed without sending credentials when the certificate would need approval', async () => {
+    const ctx = reloginSetup('relogin_untrusted');
+    inspectCertificate.mockResolvedValue({ ...strictCert, strictTlsValid: false, tlsError: 'certificate expired' });
+
+    const result = await ctx.relogin();
+
+    expect(result.ok).toBe(false);
+    expect(ctx.slInit).not.toHaveBeenCalled();
+  });
+
+  it('records a failed login and never retries that profile automatically after it', async () => {
+    const ctx = reloginSetup('relogin_lockout');
+    inspectCertificate.mockResolvedValue(strictCert);
+    ctx.slInit.mockRejectedValueOnce(new Error('Service Layer login failed with HTTP 401.'));
+
+    const first = await ctx.relogin();
+    const second = await ctx.relogin();
+
+    expect(first.ok).toBe(false);
+    expect(second.ok).toBe(false);
+    expect(second.ok === false && second.reason).toContain('no automatic retry');
+    expect(ctx.slInit).toHaveBeenCalledOnce();
+    expect(ctx.sl.disconnect).toHaveBeenCalled();
   });
 });

@@ -8,7 +8,7 @@ import { Config } from '../../src/config/settings.js';
 import { RateLimiter } from '../../src/rateLimit/rateLimiter.js';
 import { OperationCoordinator } from '../../src/security/operationCoordinator.js';
 import { registerServiceLayerTool } from '../../src/tools/executeServiceLayer.js';
-import { slConnectionKey } from '../../src/tools/connectDatabase.js';
+import { slConnectionKey, type ServiceLayerRelogin } from '../../src/tools/connectDatabase.js';
 import type { ConnectionManager, ConnectionProfile } from '../../src/config/connectionManager.js';
 
 const config: Config = {
@@ -21,7 +21,7 @@ const config: Config = {
 
 type Handler = (args: any, extra: any) => Promise<any>;
 
-function capture(overrides: Partial<Config> = {}, clientName: string | null = 'claude-code') {
+function capture(overrides: Partial<Config> = {}, clientName: string | null = 'claude-code', relogin?: ServiceLayerRelogin) {
   const handlers: Record<string, Handler> = {};
   const schemas: Record<string, Record<string, z.ZodTypeAny>> = {};
   const fakeServer = {
@@ -56,7 +56,7 @@ function capture(overrides: Partial<Config> = {}, clientName: string | null = 'c
   const effective = { ...config, ...overrides };
   registerServiceLayerTool(
     fakeServer, sl, db, new AuditLogger(effective), effective,
-    new RateLimiter({ maxCalls: 100, windowMs: 60000 }), new OperationCoordinator(), connectionManager,
+    new RateLimiter({ maxCalls: 100, windowMs: 60000 }), new OperationCoordinator(), connectionManager, relogin,
   );
   const read: Handler = (args, extra) => handlers.execute_service_layer(args, extra);
   // Writes default to the connected database; a test overrides it to probe the check.
@@ -441,5 +441,68 @@ describe('write-time profile re-read', () => {
     const result = await ctx.read({ url: 'Items' }, {});
     expect(result.isError).toBeUndefined();
     expect(ctx.connectionManager.reload).not.toHaveBeenCalled();
+  });
+});
+
+describe('execute_service_layer expired session', () => {
+  const expired = new Error('Service Layer request failed: HTTP 401 (301): Invalid session or session already timeout.');
+
+  it('logs back in once and retries a GET that hit an expired session', async () => {
+    const relogin = vi.fn().mockResolvedValue({ ok: true });
+    const { read, execute } = capture({}, 'claude-code', relogin);
+    execute.mockRejectedValueOnce(expired).mockResolvedValueOnce({ data: { value: [1] }, durationMs: 4 });
+
+    const result = await read({ url: 'Currencies' }, {});
+
+    expect(result.isError).toBeUndefined();
+    expect(relogin).toHaveBeenCalledOnce();
+    expect(execute).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports the failed re-login and does not retry the GET', async () => {
+    const relogin = vi.fn().mockResolvedValue({ ok: false, reason: 'the connected profile changed' });
+    const { read, execute } = capture({}, 'claude-code', relogin);
+    execute.mockRejectedValueOnce(expired);
+
+    const result = await read({ url: 'Currencies' }, {});
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('automatic re-login failed: the connected profile changed');
+    expect(execute).toHaveBeenCalledOnce();
+  });
+
+  it('retries only once when the session expires again right after re-login', async () => {
+    const relogin = vi.fn().mockResolvedValue({ ok: true });
+    const { read, execute } = capture({}, 'claude-code', relogin);
+    execute.mockRejectedValue(expired);
+
+    const result = await read({ url: 'Currencies' }, {});
+
+    expect(result.isError).toBe(true);
+    expect(relogin).toHaveBeenCalledOnce();
+    expect(execute).toHaveBeenCalledTimes(2);
+  });
+
+  it('never re-logs or repeats a write', async () => {
+    const relogin = vi.fn().mockResolvedValue({ ok: true });
+    const { write, execute } = capture({}, 'claude-code', relogin);
+    execute.mockRejectedValueOnce(expired);
+
+    const result = await write({ method: 'PATCH', url: "BusinessPartners('C1')", body: { CreditLimit: 10 } }, accept);
+
+    expect(result.isError).toBe(true);
+    expect(relogin).not.toHaveBeenCalled();
+    expect(execute).toHaveBeenCalledOnce();
+  });
+
+  it('does not re-log on other errors', async () => {
+    const relogin = vi.fn().mockResolvedValue({ ok: true });
+    const { read, execute } = capture({}, 'claude-code', relogin);
+    execute.mockRejectedValueOnce(new Error('Service Layer request failed: HTTP 404 (-2028): No matching records found'));
+
+    const result = await read({ url: "Items('X')" }, {});
+
+    expect(result.isError).toBe(true);
+    expect(relogin).not.toHaveBeenCalled();
   });
 });
