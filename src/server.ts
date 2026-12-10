@@ -24,7 +24,7 @@ import { RateLimiter } from './rateLimit/rateLimiter.js';
 import { registerSqlTool } from './tools/executeSql.js';
 import { registerSchemaTool } from './tools/schemaIntrospection.js';
 import { registerCheckConnectionTool } from './tools/checkConnection.js';
-import { registerConnectDatabaseTool } from './tools/connectDatabase.js';
+import { createServiceLayerRelogin, registerConnectDatabaseTool } from './tools/connectDatabase.js';
 import { registerServiceLayerTool } from './tools/executeServiceLayer.js';
 import { OperationCoordinator } from './security/operationCoordinator.js';
 import { ServiceLayerTrustStore } from './security/serviceLayerTrustStore.js';
@@ -103,7 +103,10 @@ export async function createServer(
   registerConnectDatabaseTool(server, adapter, slAdapter, logger, config, connectionManager, rateLimiter, coordinator, slTrustStore);
   registerSqlTool(server, adapter, logger, config, rateLimiter, coordinator);
   registerSchemaTool(server, adapter, logger, config, rateLimiter, coordinator);
-  registerServiceLayerTool(server, slAdapter, adapter, logger, config, rateLimiter, coordinator, connectionManager);
+  registerServiceLayerTool(
+    server, slAdapter, adapter, logger, config, rateLimiter, coordinator, connectionManager,
+    createServiceLayerRelogin(slAdapter, config, connectionManager, slTrustStore),
+  );
   registerCheckConnectionTool(server, adapter, slAdapter, logger, config, rateLimiter, coordinator);
 
   const profileCount = connectionManager.listAll().length;

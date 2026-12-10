@@ -284,6 +284,80 @@ function formatLockoutWarning(profileId: string, side: string, count: number): s
   return '';
 }
 
+export type ServiceLayerRelogin = () => Promise<{ ok: true } | { ok: false; reason: string }>;
+
+/**
+ * Logs back in to the Service Layer profile the session already holds, for a
+ * GET that came back HTTP 401 because the SL session timed out (SL drops idle
+ * sessions after its own timeout, 30 minutes by default). The adapter keeps no
+ * credentials, so they are re-read from the connections file, and only for the
+ * exact profile whose key the session carries: an edited, removed or locked
+ * profile still needs connect_database. Never prompts: a certificate that would
+ * need approval fails closed, and a side with a failed login on record is not
+ * retried, so an expired session can never add to an account lockout count.
+ * Must run inside the coordinator's exclusive section.
+ */
+export function createServiceLayerRelogin(
+  slAdapter: ServiceLayerAdapter,
+  config: Config,
+  connectionManager: ConnectionManager,
+  trustStore: ServiceLayerTrustStore,
+): ServiceLayerRelogin {
+  const noPrompt = {
+    sendRequest: () => Promise.reject(new Error('automatic re-login cannot ask for approval')),
+  } as unknown as RequestHandlerExtra<ServerRequest, ServerNotification>;
+
+  return async () => {
+    const sessionKey = slAdapter.getConnectionKey();
+    connectionManager.reload();
+    const profile = sessionKey
+      ? connectionManager.listAll().find(p => hasSlCredentials(p) && slConnectionKey(p) === sessionKey)
+      : undefined;
+    if (!profile) {
+      const blocked = connectionManager.blockedReason();
+      return {
+        ok: false,
+        reason: blocked
+          ? `the connections file cannot be read to confirm the profile. ${blocked}`
+          : 'the connected profile changed or is gone in the connections file. Reconnect it with connect_database.',
+      };
+    }
+    if (!profile.slPassword) {
+      return { ok: false, reason: 'slPassword is missing or empty for this profile; no login was attempted.' };
+    }
+    if (getFailedAttempts(profile.id).sl > 0) {
+      return { ok: false, reason: `a recent Service Layer login for "${profile.id}" failed; no automatic retry. Reconnect it with connect_database.` };
+    }
+
+    let attempted = false;
+    try {
+      const tls = await resolveServiceLayerTls(profile, config, trustStore, noPrompt);
+      attempted = true;
+      await slAdapter.init({
+        database: profile.dbName,
+        username: profile.slUser!,
+        password: profile.slPassword,
+        url: profile.slUrl!,
+        timeoutMs: config.slTimeoutMs,
+        maxResponseChars: config.maxResultChars,
+        tlsMode: tls.tlsMode,
+        tlsServerName: tls.tlsServerName,
+        certificateSha256: tls.certificateSha256,
+        connectionKey: sessionKey,
+        dbType: profile.dbType,
+        allowedMethods: profile.slAllowedMethods,
+        writeApproval: profile.slWriteApproval,
+      });
+      resetFailures(profile.id, 'sl');
+      return { ok: true };
+    } catch (err) {
+      if (attempted) recordFailure(profile.id, 'sl');
+      await slAdapter.disconnect();
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+  };
+}
+
 export function registerConnectDatabaseTool(
   server: McpServer,
   adapter: DbAdapter,

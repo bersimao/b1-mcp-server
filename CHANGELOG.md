@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- **Expired Service Layer session**: a GET that gets HTTP 401 (SL session timed out, 30 minutes idle
+  by default) now logs back in to the same profile once and repeats the GET. Credentials are re-read
+  from the connections file, never kept by the adapter. No re-login when the profile changed or is
+  gone, when its certificate would need approval, or after a failed SL login on that profile (lockout
+  safety). Writes are never repeated. Audited under rule `slSessionRelogin`.
+
+### Security
+- `cross-spawn` lockfile bump to clear a critical `npm audit` advisory (transitive, via the MCP SDK).
+
 ## [1.7.0] - 2026-11-25
 
 ### Added
